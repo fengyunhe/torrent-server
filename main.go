@@ -2,12 +2,14 @@ package main
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -41,7 +43,31 @@ var (
 	dataDir    string
 	port       = 18080
 	aria2Rpc   = "http://localhost:6800/jsonrpc"
-	aria2Token = "" // aria2 RPC secret，为空表示无验证
+	aria2Token = ""
+
+	// 默认 tracker 列表，加速磁力链接 metadata 获取
+	defaultTrackers = []string{
+		"udp://tracker.opentrackr.org:1337/announce",
+		"udp://open.demonii.com:1337/announce",
+		"udp://tracker.torrent.eu.org:451/announce",
+		"udp://tracker.bt4g.com:2095/announce",
+		"udp://open.stealth.si:80/announce",
+		"udp://tracker.pirateparty.gr:6969/announce",
+		"udp://tracker.cyberia.is:6969/announce",
+		"udp://exodus.desync.com:6969/announce",
+		"udp://tracker.openbittorrent.com:6969/announce",
+		"udp://tracker.tiny-vps.com:6969/announce",
+		"udp://tracker.moeking.me:6969/announce",
+		"udp://explodie.org:6969/announce",
+		"udp://tracker.filemail.com:6969/announce",
+		"udp://tracker.dler.org:80/announce",
+		"udp://p4p.arenabg.com:1337/announce",
+		"udp://retracker.hotplug.ru:2710/announce",
+		"udp://tracker.skyts.net:6969/announce",
+		"udp://tracker.leechshield.link:443/announce",
+		"https://tracker.aburaya.live:443/announce",
+		"wss://tracker.openwebtorrent.com:443/announce",
+	}
 )
 
 func main() {
@@ -101,6 +127,29 @@ func startAria2() {
 		"--dir="+dataDir,
 		"--daemon=true",
 		"--log=/tmp/aria2.log",
+		// 优化磁力链接下载
+		"--enable-dht=true",
+		"--enable-dht6=false",
+		"--bt-enable-lpd=true",
+		"--listen-port=6881-6999",
+		"--dht-listen-port=6881",
+		"--bt-max-peers=80",
+		"--peer-id-prefix=-aria2-",
+		"--user-agent=aria2",
+		"--bt-request-peer-speed-limit=1M",
+		"--bt-max-open-files=100",
+		"--file-allocation=falloc",
+		"--allow-overwrite=true",
+		"--bt-tracker-timeout=30",
+		"--bt-tracker-connect-timeout=10",
+		"--max-tries=30",
+		"--retry-wait=3",
+		"--timeout=60",
+		"--connect-timeout=15",
+		"--lowest-speed-limit=0",
+		"--max-connection-per-server=16",
+		"--min-split-size=1M",
+		"--split=16",
 	)
 
 	err = cmd.Start()
@@ -211,17 +260,48 @@ func handleAddMagnet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 通过 aria2 添加磁力链接
+	// 通过 aria2 添加磁力链接，自动追加默认 tracker
+	magnet = appendTrackers(magnet)
+
+	// 尝试从 itorrents.org 获取 .torrent 文件
+	torrentURL := fmt.Sprintf("https://itorrents.org/torrent/%s.torrent", infoHash)
+	torrentPath := filepath.Join(dataDir, infoHash+".torrent")
+
 	params := []interface{}{}
 	if aria2Token != "" {
 		params = append(params, "token:"+aria2Token)
 	}
-	params = append(params, []string{magnet})
-	params = append(params, map[string]interface{}{
-		"dir": dataDir,
-	})
 
-	resp, err := aria2Call(aria2Request{"aria2.addUri", params})
+	downloadURL := magnet
+	useTorrent := false
+	if downloadTorrentFile(torrentURL, torrentPath) {
+		log.Printf("成功获取 .torrent 文件: %s", torrentPath)
+		useTorrent = true
+	} else {
+		log.Printf("获取 .torrent 文件失败，使用磁力链接")
+	}
+
+	if useTorrent {
+		// 用 addTorrent 添加 .torrent 文件（需要 base64 编码）
+		torrentData, err := os.ReadFile(torrentPath)
+		if err != nil {
+			http.Error(w, "读取 .torrent 文件失败: "+err.Error(), http.StatusInternalServerError)
+			return
+		}
+		params = append(params, base64.StdEncoding.EncodeToString(torrentData))
+		params = append(params, []string{}) // uris
+		params = append(params, map[string]interface{}{"dir": dataDir})
+	} else {
+		params = append(params, []string{downloadURL})
+		params = append(params, map[string]interface{}{"dir": dataDir})
+	}
+
+	method := "aria2.addUri"
+	if useTorrent {
+		method = "aria2.addTorrent"
+	}
+
+	resp, err := aria2Call(aria2Request{method, params})
 	if err != nil {
 		http.Error(w, "添加任务失败: "+err.Error(), http.StatusInternalServerError)
 		return
@@ -508,6 +588,24 @@ func refreshTaskStatus(task *Task) {
 		task.FilePath = maxFile.Path
 	}
 
+	// 检测 metadata 下载完成（磁力链接先获取 metadata）
+	// aria2 在 pause-metadata=false 时，metadata 完成后会自动开始下载实际文件
+	// 此时任务 GID 会变化，我们需要更新 GID
+	if (status.Status == "complete" || status.Status == "paused") && maxFile.Path != "" && strings.Contains(maxFile.Path, "[METADATA]") {
+		// metadata 已获取，aria2 应该自动开始下载，先 unpause
+		if status.Status == "paused" {
+			params2 := []interface{}{}
+			if aria2Token != "" {
+				params2 = append(params2, "token:"+aria2Token)
+			}
+			params2 = append(params2, task.aria2Gid)
+			aria2Call(aria2Request{"aria2.unpause", params2})
+		}
+		task.Status = "downloading"
+		task.Progress = 0
+		return
+	}
+
 	// 如果下载进度超过 2% 且文件路径已知，标记为 ready（可以边下边播）
 	if task.Status == "downloading" && task.FilePath != "" && task.Progress > 2 {
 		task.Status = "ready"
@@ -518,6 +616,140 @@ func refreshTaskStatus(task *Task) {
 	if task.Status == "complete" {
 		task.Status = "ready"
 	}
+}
+
+// startDownloadFromMetadata 从 metadata 文件启动真正的下载
+func startDownloadFromMetadata(task *Task, metadataVirtualPath string) {
+	// aria2 在 bt-save-metadata=true 时会把 metadata 保存到磁盘
+	// 尝试多种路径查找 .torrent 文件
+	infoHash := task.InfoHash
+	var torrentPath string
+
+	// 搜索路径：dataDir 及子目录
+	searchDirs := []string{dataDir, filepath.Join(dataDir, "Sintel"), filepath.Dir(metadataVirtualPath)}
+	for _, dir := range searchDirs {
+		// 按规则查找: {name}.torrent 或 {infoHash}.torrent
+		patterns := []string{
+			filepath.Join(dir, infoHash+".torrent"),
+			filepath.Join(dir, "Sintel.torrent"),
+			filepath.Join(dir, strings.ToLower(infoHash)+".torrent"),
+		}
+		for _, p := range patterns {
+			if _, err := os.Stat(p); err == nil {
+				torrentPath = p
+				break
+			}
+		}
+		if torrentPath != "" {
+			break
+		}
+	}
+
+	// 如果找不到精确文件，搜索 dataDir 下所有 .torrent
+	if torrentPath == "" {
+		_ = filepath.Walk(dataDir, func(path string, fi os.FileInfo, err error) error {
+			if err != nil || torrentPath != "" {
+				return nil
+			}
+			if !fi.IsDir() && strings.HasSuffix(strings.ToLower(path), ".torrent") {
+				// 比较文件大小，metadata 应该比较小
+				if fi.Size() > 0 && fi.Size() < 100000 {
+					torrentPath = path
+				}
+			}
+			return nil
+		})
+	}
+
+	if torrentPath == "" {
+		log.Printf("未找到 metadata 保存的 .torrent 文件，在 dataDir 下搜索:")
+		files, _ := filepath.Glob(filepath.Join(dataDir, "*", "*.torrent"))
+		for _, f := range files {
+			log.Printf("  found: %s", f)
+		}
+		// 递归搜索
+		allFiles, _ := filepath.Glob(filepath.Join(dataDir, "**", "*.torrent"))
+		for _, f := range allFiles {
+			log.Printf("  found deep: %s", f)
+		}
+		task.Status = "error"
+		task.Error = "未找到 .torrent 文件"
+		return
+	}
+	log.Printf("找到 .torrent 文件: %s", torrentPath)
+
+	// 删除旧 aria2 任务
+	if task.aria2Gid != "" {
+		params := []interface{}{}
+		if aria2Token != "" {
+			params = append(params, "token:"+aria2Token)
+		}
+		params = append(params, task.aria2Gid)
+		aria2Call(aria2Request{"aria2.removeDownloadResult", params})
+	}
+
+	// 用 .torrent 文件创建新的下载任务
+	params := []interface{}{}
+	if aria2Token != "" {
+		params = append(params, "token:"+aria2Token)
+	}
+	params = append(params, []string{"file://" + torrentPath})
+	params = append(params, map[string]interface{}{
+		"dir":       dataDir,
+		"seed-time": "0",
+	})
+
+	resp, err := aria2Call(aria2Request{"aria2.addUri", params})
+	if err != nil {
+		log.Printf("从 metadata 启动下载失败: %v", err)
+		task.Status = "error"
+		task.Error = err.Error()
+		return
+	}
+
+	var newGid string
+	json.Unmarshal(resp.Result, &newGid)
+	task.aria2Gid = newGid
+	task.Status = "downloading"
+	task.Progress = 0
+	task.FilePath = ""
+	task.FileSize = 0
+	log.Printf("从 metadata 启动下载成功, GID=%s", newGid)
+}
+
+// downloadTorrentFile 从 URL 下载 .torrent 文件到本地
+func downloadTorrentFile(url, savePath string) bool {
+	client := &http.Client{Timeout: 15 * time.Second}
+	resp, err := client.Get(url)
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != 200 {
+		return false
+	}
+
+	f, err := os.Create(savePath)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+
+	_, err = io.Copy(f, resp.Body)
+	return err == nil
+}
+
+// appendTrackers 为磁力链接追加默认 tracker
+func appendTrackers(magnet string) string {
+	// 检查已有 tr 参数
+	lower := strings.ToLower(magnet)
+	for _, tr := range defaultTrackers {
+		if !strings.Contains(lower, strings.ToLower(tr)) {
+			magnet += "&tr=" + url.QueryEscape(tr)
+		}
+	}
+	return magnet
 }
 
 // parseInfoHash 从磁力链接中解析 infohash
